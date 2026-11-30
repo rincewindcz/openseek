@@ -4,7 +4,9 @@
 local json = require "lib.json"
 local Log  = require "engine.core.log"
 
--- Player-made maps: one JSON file per map in maps/ of the save directory. A map
+-- Player-made maps: one JSON file per map in maps/ of the save directory, and
+-- the maps that ship with the game in content/maps/ (bundled: read only, and a
+-- player's map of the same name hides one). A map
 -- holds sprite names, class references into the pack's stages and coordinates,
 -- never pixels. engine/game/map_compiler.lua turns one into the stage table
 -- the world loads.
@@ -124,8 +126,9 @@ local Log  = require "engine.core.log"
 --   view         the editor's last view { x, y, zoom }
 local MapFile = {}
 
-MapFile.DIR    = "maps"
-MapFile.FORMAT = 1
+MapFile.DIR         = "maps"
+MapFile.BUNDLED_DIR = "content/maps"
+MapFile.FORMAT      = 1
 
 MapFile.MIN_SIZE     = 1024
 MapFile.MAX_SIZE     = 4096
@@ -149,8 +152,19 @@ function MapFile.path(name)
     return MapFile.DIR .. "/" .. name .. ".json"
 end
 
+function MapFile.bundled_path(name)
+    return MapFile.BUNDLED_DIR .. "/" .. name .. ".json"
+end
+
+-- True when the map `name` is one that ships with the game.
+function MapFile.bundled(name)
+    return love.filesystem.getInfo(MapFile.path(name)) == nil
+        and love.filesystem.getInfo(MapFile.bundled_path(name)) ~= nil
+end
+
 function MapFile.exists(name)
     return love.filesystem.getInfo(MapFile.path(name)) ~= nil
+        or love.filesystem.getInfo(MapFile.bundled_path(name)) ~= nil
 end
 
 -- A file name for a display name: lowercase letters, digits and underscores,
@@ -496,7 +510,7 @@ end
 -- files
 
 function MapFile.read(name)
-    local path = MapFile.path(name)
+    local path = MapFile.bundled(name) and MapFile.bundled_path(name) or MapFile.path(name)
     local raw  = love.filesystem.getInfo(path) and love.filesystem.read(path)
     if not raw then return nil, "no such map" end
     local map, err = MapFile.decode(raw)
@@ -537,24 +551,31 @@ function MapFile.import(text, file_name)
     return name
 end
 
--- Every readable map: { name, map, hash, modified }, newest first. A name with a
--- leading underscore is the editor's own (a map being tried, unsaved changes
--- kept aside) and is not listed.
+-- Every readable map: { name, map, hash, modified, bundled }, the player's
+-- newest first, then the bundled ones by file name. A name with a leading
+-- underscore is the editor's own (a map being tried, unsaved changes kept
+-- aside) and is not listed.
 function MapFile.list()
-    local out = {}
-    if not love.filesystem.getInfo(MapFile.DIR) then return out end
-    for _, item in ipairs(love.filesystem.getDirectoryItems(MapFile.DIR)) do
-        local name = item:match("^([a-z0-9][a-z0-9_]*)%.json$")
-        if name then
-            local map, raw = MapFile.read(name)
-            if map then
-                local info = love.filesystem.getInfo(MapFile.path(name))
-                out[#out + 1] = { name = name, map = map, hash = MapFile.hash(raw), modified = info and info.modtime or 0 }
+    local out, seen = {}, {}
+    for _, dir in ipairs({ MapFile.DIR, MapFile.BUNDLED_DIR }) do
+        local bundled = dir == MapFile.BUNDLED_DIR
+        local items   = love.filesystem.getInfo(dir) and love.filesystem.getDirectoryItems(dir) or {}
+        for _, item in ipairs(items) do
+            local name = item:match("^([a-z0-9][a-z0-9_]*)%.json$")
+            if name and not seen[name] then
+                seen[name] = true
+                local map, raw = MapFile.read(name)
+                if map then
+                    local info = love.filesystem.getInfo(dir .. "/" .. item)
+                    out[#out + 1] = { name = name, map = map, hash = MapFile.hash(raw),
+                                      modified = info and info.modtime or 0, bundled = bundled }
+                end
             end
         end
     end
     table.sort(out, function(a, b)
-        if a.modified ~= b.modified then return a.modified > b.modified end
+        if a.bundled ~= b.bundled then return b.bundled end
+        if not a.bundled and a.modified ~= b.modified then return a.modified > b.modified end
         return a.name < b.name
     end)
     return out

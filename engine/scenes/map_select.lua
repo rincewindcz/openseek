@@ -29,10 +29,14 @@ local Validate   = require "engine.editor.validate"
 -- (engine/game/records.lua) on the difficulty it would be played on now: per
 -- way of playing it the fastest win and the highest score, whose recording
 -- BEST plays back (left / right pick one or two players when both are held).
--- A map file dropped on the window is imported.
--- Reached from the ADVANCED submenu.
+-- A map file dropped on the window is imported. The maps that ship with the
+-- game (MapFile.bundled) cannot be erased, and the editor opens one as a new
+-- map. Reached from the ADVANCED submenu, and play only (no NEW MAP, EDIT,
+-- COPY, FOLDER or erasing, the bundled maps first) from NEW GAME / CUSTOM MAP,
+-- on every platform.
 --
--- enter() takes { return_to = <scene name>, note = <a line to show> }.
+-- enter() takes { return_to = <scene name>, play_only = <bool>, note = <a line
+-- to show> }; without return_to it keeps the way it was entered before.
 local MapSelect = Class(Scene)
 
 MapSelect.ui_pointer = true
@@ -68,6 +72,14 @@ local ACTIONS = {
     { id = "edit", label = "EDIT" }, { id = "copy", label = "COPY" }, { id = "folder", label = "FOLDER" },
     { id = "exit", label = "EXIT" },
 }
+local PLAY_ACTIONS = {
+    { id = "play", label = "PLAY" }, { id = "coop", label = "2P" }, { id = "best", label = "BEST" },
+    { id = "exit", label = "EXIT" },
+}
+local EDIT_ONLY = { edit = true, copy = true, folder = true }
+
+local HINTS      = "{ENTER} PLAY  {2} CO-OP  {B} BEST RUN  {E} EDIT  {C} COPY  {DEL} ERASE  {ESC} BACK"
+local PLAY_HINTS = "{ENTER} PLAY  {2} CO-OP  {B} BEST RUN  {ESC} BACK"
 local ACTION_GAP = 12
 
 local PLAYERS = { [1] = "1 PLAYER", [2] = "2 PLAYERS" }
@@ -86,7 +98,9 @@ end
 
 function MapSelect:enter(opts)
     opts = opts or {}
+    if opts.return_to then self.play_only = opts.play_only == true end
     self.return_to = opts.return_to or self.return_to or "advanced_menu"
+    self.actions   = self.play_only and PLAY_ACTIONS or ACTIONS
     self.t         = 0
     self.cursor    = self.cursor or 1
     self.scroll    = 0
@@ -99,11 +113,19 @@ function MapSelect:enter(opts)
     if opts.note then self:_say(opts.note) end
 end
 
--- Rows: NEW MAP first, then the maps, newest first.
+-- Rows: NEW MAP first, then the player's maps, newest first, then the
+-- bundled ones. Play only: the bundled maps, then the player's.
 function MapSelect:_refresh()
-    self.rows = { { kind = "new" } }
+    self.rows = self.play_only and {} or { { kind = "new" } }
+    local first = #self.rows
     for _, item in ipairs(MapFile.list()) do
-        self.rows[#self.rows + 1] = { kind = "map", name = item.name, map = item.map, hash = item.hash }
+        local row = { kind = "map", name = item.name, map = item.map, hash = item.hash, bundled = item.bundled }
+        if self.play_only and item.bundled then
+            first = first + 1
+            table.insert(self.rows, first, row)
+        else
+            self.rows[#self.rows + 1] = row
+        end
     end
     self.cursor = math.max(1, math.min(self.cursor, #self.rows))
     self:_scroll_to(self.cursor)
@@ -147,6 +169,7 @@ end
 
 function MapSelect:_move(dir)
     local n = #self.rows
+    if n == 0 then return end
     self.cursor = ((self.cursor - 1 + dir) % n) + 1
     self.pending_delete = nil
     self:_scroll_to(self.cursor)
@@ -286,6 +309,7 @@ end
 function MapSelect:_act(id)
     local row = self.rows[self.cursor]
     self.pending_delete = nil
+    if self.play_only and EDIT_ONLY[id] then return end
     if id == "exit" then self:_back()
     elseif id == "folder" then self:_open_folder()
     elseif not row then return
@@ -301,7 +325,12 @@ end
 -- Delete needs a second press on the same map, as in the saves screen.
 function MapSelect:_delete()
     local row = self.rows[self.cursor]
-    if not row or row.kind ~= "map" then return end
+    if self.play_only or not row or row.kind ~= "map" then return end
+    if row.bundled then
+        Audio.play_event("ui.back")
+        self:_say("A MAP THAT COMES WITH THE GAME CANNOT BE ERASED")
+        return
+    end
     if self.pending_delete ~= row.name then
         self.pending_delete = row.name
         return
@@ -323,7 +352,7 @@ function MapSelect:keypressed(key)
     elseif key == "e"      then self:_act("edit")
     elseif key == "c"      then self:_act("copy")
     elseif key == "f"      then self:_act("folder")
-    elseif key == "n"      then self.cursor = 1; self:_act("edit")
+    elseif key == "n"      then if not self.play_only then self.cursor = 1; self:_act("edit") end
     elseif key == "delete" or key == "backspace" then self:_delete()
     elseif key == "escape" then self:_back()
     end
@@ -338,10 +367,11 @@ end
 -- The action words sit right-aligned on one line; x of each, left to right.
 function MapSelect:_action_spans()
     local spans, x = {}, ART_RX
-    for i = #ACTIONS, 1, -1 do
-        local w = self.font:width(ACTIONS[i].label)
+    local actions = self.actions
+    for i = #actions, 1, -1 do
+        local w = self.font:width(actions[i].label)
         x = x - w
-        spans[i] = { x = x, w = w, id = ACTIONS[i].id, label = ACTIONS[i].label }
+        spans[i] = { x = x, w = w, id = actions[i].id, label = actions[i].label }
         x = x - ACTION_GAP
     end
     return spans
@@ -383,7 +413,7 @@ function MapSelect:mousepressed(x, y)
         return
     end
     local i = self:_index_at(x, y)
-    if not i then return end
+    if not i or not self.rows[i] then return end
     self.cursor = i
     self:_act(self.rows[i].kind == "new" and "edit" or "play")
 end
@@ -471,7 +501,7 @@ end
 function MapSelect:_draw_detail(fade)
     local row = self.rows[self.cursor]
     local col = { 1, 1, 1, 0.55 * fade }
-    local text, wins = "", nil
+    local text, wins
     if self.note then
         text = self.note.text
     elseif self.pending_delete then
@@ -492,6 +522,7 @@ function MapSelect:_draw_detail(fade)
             parts[#parts + 1] = "ON " .. (Difficulty.preset_label(level_of(row)) or "CUSTOM")
         end
         if map.based_on then parts[#parts + 1] = "COPY OF " .. map.based_on:upper() end
+        if row.bundled and not self.play_only then parts[#parts + 1] = "COMES WITH THE GAME" end
         text = table.concat(parts, "   ")
         local records = self:_records(row)
         local watched = self:_best_mode(row)
@@ -506,6 +537,8 @@ function MapSelect:_draw_detail(fade)
         if #wins == 0 then wins[1] = { text = "NOT WON YET", lit = true } end
     elseif row then
         text = "START A MAP OF YOUR OWN IN THE EDITOR"
+    else
+        text = "NO MAPS YET"
     end
     self.font:print(fit(self.font, text, ART_RX - NAME_X), NAME_X, DETAIL_Y, { color = col })
     local x = NAME_X
@@ -545,7 +578,7 @@ function MapSelect:draw()
     g.setColor(0, 0, 0, PANEL_ALPHA * fade)
     g.rectangle("fill", PANEL_X, PANEL_Y, PANEL_W, PANEL_H, 4)
 
-    local title = "MAPS"
+    local title = self.play_only and "CUSTOM MAPS" or "MAPS"
     self.font:print(title, (DESIGN_W - self.font:width(title)) / 2, TITLE_Y,
         { color = { GOLD[1], GOLD[2], GOLD[3], fade } })
 
@@ -563,9 +596,7 @@ function MapSelect:draw()
         self.font:print(span.label, span.x, INFO_Y, { color = col })
     end
 
-    Hint.print_centered(self.hint_font,
-        "{ENTER} PLAY  {2} CO-OP  {B} BEST RUN  {E} EDIT  {C} COPY  {DEL} ERASE  {ESC} BACK",
-        DESIGN_W, FOOTER_Y, { alpha = fade })
+    Hint.print_centered(self.hint_font, self.play_only and PLAY_HINTS or HINTS, DESIGN_W, FOOTER_Y, { alpha = fade })
 
     g.pop()
     g.setColor(1, 1, 1, 1)

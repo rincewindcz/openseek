@@ -6,7 +6,8 @@ local Scene = require "engine.core.scene"
 local Menu  = require "engine.ui.menu"
 
 -- NEW GAME mode picker, in the main menu's style: a solo or a two-player
--- split-screen campaign, both continuing to the vehicle select screen. Reached
+-- split-screen campaign, both continuing to the vehicle select screen, or a
+-- custom map (the map list, play only: engine/scenes/map_select.lua). Reached
 -- by replacing the main menu (a running game underneath stays suspended until
 -- a run actually starts); CANCEL and Esc put the main menu back.
 local NewGame = Class(Scene)
@@ -15,7 +16,8 @@ NewGame.ui_pointer = true
 
 local ENTRIES = {
     { id = "solo",   label = "SOLO CAMPAIGN" },
-    { id = "coop",   label = "LOCAL COOP", gap_after = 8 },
+    { id = "coop",   label = "LOCAL COOP" },
+    { id = "map",    label = "CUSTOM MAP", gap_after = 8 },
     { id = "cancel", label = "CANCEL" },
 }
 
@@ -32,6 +34,8 @@ function NewGame:_select(id)
     local scenes = self.app.scenes
     if id == "solo" or id == "coop" then
         scenes:replace("vehicle_select", { players = (id == "coop") and 2 or 1, return_to = "new_game" })
+    elseif id == "map" then
+        scenes:replace("map_select", { return_to = "new_game", play_only = true })
     else
         scenes:replace("main_menu")
     end

@@ -23,6 +23,11 @@ local Log     = require "engine.core.log"
 -- Widgets come from tools/export_mission.py (assets/mission/); the backdrop and
 -- objective-icon columns are the already-exported fullscreen / phase art.
 --
+-- A player-made map's name goes on a dark band over the backdrop's top edge,
+-- which hides the "MISSION 0X" baked into it, in the gold MAIN font of the
+-- original's mission pictures when that holds every letter and fits, else in
+-- CHARSTIT.
+--
 -- The objective icon under the pointer lights up (not in the original): the
 -- night mission's cards are drawn in its dark palette and are hard to read.
 local MissionMenu = Class()
@@ -31,7 +36,11 @@ MissionMenu.SLOT_LINES = 6   -- lines of text that fill one box slot
 
 local DW, DH = Layout.DESIGN_W, Layout.DESIGN_H
 
-local TITLE_Y = 26
+local TITLE_Y    = 26
+local BAND_H     = 31      -- a map's title band: opaque down to here (the baked title ends at 29)
+local BAND_FADE  = 10      -- then fading out over this many rows
+local BAND_ALPHA = 0.9
+local BAND_PAD   = 8       -- side margin of a map's name in the band
 local AUTHOR_Y   = 37      -- a map's author, under its name
 local AUTHOR_DIM = 0.7     -- drawn this much darker than the name
 local CLOSED_DIM = 0.35    -- a button a map closed
@@ -205,6 +214,9 @@ function MissionMenu:open(stage_name, own)
     self.backdrop   = self:_img(string.format("assets/fullscreen/STAGE0%d_MS.png", m))
     self.title      = not own and self:_img(string.format("assets/mission/title_phase0%d.png", p + 1)) or nil
     self.title_text = own and tostring(own.name or ""):upper() or nil
+    local big       = Font.get("main")
+    self.title_font = self.title_text and big:covers(self.title_text)
+                      and big:width(self.title_text) <= DW - 2 * BAND_PAD and big or self.font
     local author    = own and tostring(own.author or ""):upper() or ""
     self.author     = author:match("%S") and ("BY " .. author) or nil
     self.disabled   = own and own.disabled or {}
@@ -393,7 +405,10 @@ function MissionMenu:draw()
     if self.title then
         g.draw(self.title, (DW - self.title:getWidth()) / 2, TITLE_Y)
     elseif self.title_text then
-        self.font:print(self.title_text, (DW - self.font:width(self.title_text)) / 2, TITLE_Y)
+        self:_draw_band(fade)
+        local font = self.title_font
+        font:print(self.title_text, math.floor((DW - font:width(self.title_text)) / 2),
+            math.floor((BAND_H - font.line_height) / 2), { color = { 1, 1, 1, fade } })
         if self.author then
             self.font:print(self.author, (DW - self.font:width(self.author)) / 2, AUTHOR_Y,
                 { color = { AUTHOR_DIM, AUTHOR_DIM, AUTHOR_DIM, fade } })
@@ -448,6 +463,19 @@ function MissionMenu:draw()
 
     g.pop()
     g.setColor(1, 1, 1, 1)
+end
+
+-- The band a map's name sits on: opaque over the baked-in title, then fading
+-- into the picture.
+function MissionMenu:_draw_band(fade)
+    local g = love.graphics
+    g.setColor(0, 0, 0, BAND_ALPHA * fade)
+    g.rectangle("fill", 0, 0, DW, BAND_H)
+    for i = 1, BAND_FADE do
+        g.setColor(0, 0, 0, BAND_ALPHA * fade * (1 - i / (BAND_FADE + 1)))
+        g.rectangle("fill", 0, BAND_H + i - 1, DW, 1)
+    end
+    g.setColor(1, 1, 1, fade)
 end
 
 return MissionMenu

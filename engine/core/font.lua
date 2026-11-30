@@ -151,6 +151,15 @@ function Font:width(text, scale, tracking)
     return w
 end
 
+-- True when every character of text but the spaces has a glyph.
+function Font:covers(text)
+    for i = 1, #text do
+        local ch = text:sub(i, i)
+        if ch ~= " " and not self:_glyph_for(ch) then return false end
+    end
+    return true
+end
+
 function Font:word_width(scale, tracking)
     scale, tracking = scale or 1, tracking or 1
     local w = 0

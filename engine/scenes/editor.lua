@@ -280,6 +280,14 @@ function Editor:open_map(name)
         if not self.doc then self:_blank() end
         return
     end
+    -- A map that comes with the game is never written over: it opens as a new
+    -- map, which SAVE names.
+    if MapFile.bundled(name) then
+        self:_set_doc(Document:new(map))
+        self:say("A MAP THAT COMES WITH THE GAME: SAVE KEEPS A COPY")
+        Log.info("editor", "opened bundled %s (%d objects)", name, #map.objects)
+        return
+    end
     self:_set_doc(Document:new(map, name))
     Log.info("editor", "opened %s (%d objects)", name, #map.objects)
     if MapFile.exists(self:_auto_name(name)) then self:_offer_restore(name) end
