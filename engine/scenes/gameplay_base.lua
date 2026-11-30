@@ -783,8 +783,4 @@ function GameplayBase:mousereleased(_x, _y)
     end
 end
 
-function GameplayBase:wheelmoved(_dx, dy)
-    self.app.camera:on_wheel(dy)
-end
-
 return GameplayBase

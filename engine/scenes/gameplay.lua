@@ -622,17 +622,13 @@ function Gameplay:_mouse_live()
 end
 
 -- Mouse steering: the middle button takes off and lands, the wheel cycles the
--- weapon instead of zooming the view.
+-- weapon.
 function Gameplay:mousepressed(_x, _y, button)
     if button == MouseStick.TAKEOFF_BUTTON and self:_mouse_live() then self.source:queue("takeoff") end
 end
 
-function Gameplay:wheelmoved(dx, dy)
-    if not self:_mouse_live() then
-        GameplayBase.wheelmoved(self, dx, dy)
-    elseif dy ~= 0 then
-        self.source:queue("weapon")
-    end
+function Gameplay:wheelmoved(_dx, dy)
+    if dy ~= 0 and self:_mouse_live() then self.source:queue("weapon") end
 end
 
 -- Touch controls take a touch unless the stats screen or a playback owns the

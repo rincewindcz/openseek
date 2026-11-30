@@ -8,7 +8,7 @@ local ZOOMS = { 0.125, 0.25, 0.5, 1, 2, 3, 4, 6, 8 }
 
 -- The zoom a gameplay scene opens at. Simulation code that has to convert between
 -- art pixels and world units uses this fixed reference (Camera.game_zoom), never
--- the live zoom the player can change with the wheel.
+-- the live zoom (the intro tween, the view scale, photo mode).
 local GAME_ZOOM_INDEX = 6
 
 local Camera = Class()
@@ -72,8 +72,7 @@ function Camera:zoom()
     return ZOOMS[self.zoom_index] * self:_scale()
 end
 
--- The fixed gameplay zoom, independent of any camera instance and of what the
--- player has zoomed to. Simulation code converting art pixels to world units uses
+-- The fixed gameplay zoom, independent of any camera instance. Simulation code converting art pixels to world units uses
 -- this; presentation uses the live zoom.
 function Camera.game_zoom()
     return ZOOMS[GAME_ZOOM_INDEX]
@@ -106,20 +105,11 @@ function Camera:tick_zoom(dt)
     if za.t >= za.dur then self.zoom_anim = nil end
 end
 
-function Camera:set_zoom(zoom_index, mx, my)
+function Camera:set_zoom(zoom_index)
     self.zoom_anim = nil
     zoom_index = math.max(1, math.min(#ZOOMS, zoom_index))
     if zoom_index == self.zoom_index then return end
-    local w, h = self:dims()
-    mx = mx or w / 2
-    my = my or h / 2
-    local old_z = self:zoom()
-    local wx = self.x + (mx - w / 2) / old_z
-    local wy = self.y + (my - h / 2) / old_z
     self.zoom_index = zoom_index
-    local new_z = self:zoom()
-    self.x = wx - (mx - w / 2) / new_z
-    self.y = wy - (my - h / 2) / new_z
     self:clamp()
 end
 
@@ -137,11 +127,6 @@ function Camera:update(dt)
     if kb("w") or kb("up")    then self.y = self.y - speed end
     if kb("s") or kb("down")  then self.y = self.y + speed end
     self:clamp()
-end
-
-function Camera:on_wheel(dy)
-    local mx, my = love.mouse.getPosition()
-    self:set_zoom(self.zoom_index + (dy > 0 and 1 or -1), mx, my)
 end
 
 -- Apply the camera transform.  When self.angle is set, the world is rotated
