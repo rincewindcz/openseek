@@ -206,7 +206,9 @@ function AirStrike:_detonate(strike, impact)
     self.combat:add_effect(spec.explosion, x, y, { scale = spec.explosion_scale or 1 })
     if spec.debris then self.world:spawn_debris(x, y, spec.debris) end
     local r2 = spec.impact_radius * spec.impact_radius
-    for _, e in ipairs(self.world.hittable) do
+    local near, n = self.world:hittable_near(x, y, spec.impact_radius)
+    for i = 1, n do
+        local e = near[i]
         if e:is_alive() and not e.hide_shielded then
             local dx, dy = self.world:delta(e.x, e.y, x, y)
             if dx * dx + dy * dy < r2 then
@@ -216,6 +218,7 @@ function AirStrike:_detonate(strike, impact)
             end
         end
     end
+    self.world:release_hittable()
     if strike.enemy then
         self:_hit_players(spec, x, y)
     else

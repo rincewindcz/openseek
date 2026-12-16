@@ -648,6 +648,39 @@ end
 
 -- radar
 
+-- The radar's blip lists, reused every frame: flat x, y pairs and their count n.
+local RADAR_BLIP_LISTS = {
+    "buildings", "base_buildings", "base", "enemies", "air", "pickups", "strikes", "objectives", "places",
+}
+
+local NONE = {}
+
+-- Add the scope position of world point (ex, ey) to blips when it lies inside
+-- the scope. view holds the player's place, the scale and the turn.
+local function plot_blip(world, view, blips, ex, ey)
+    local wdx, wdy = world:delta(ex, ey, view.x, view.y)
+    local dx = wdx * view.scale
+    local dy = wdy * view.scale
+    local rx = dx * view.cos - dy * view.sin
+    local ry = dx * view.sin + dy * view.cos
+    if rx * rx + ry * ry <= view.r2 then
+        local n = blips.n
+        blips[n + 1], blips[n + 2] = rx, ry
+        blips.n = n + 2
+    end
+end
+
+local function draw_blips(g, view, blips, colors, size)
+    local half     = view.dot_r * (size or 1)
+    local dim, lit = colors.classic, colors.bright
+    local backdrop = view.backdrop
+    g.setColor(dim[1] + (lit[1] - dim[1]) * backdrop, dim[2] + (lit[2] - dim[2]) * backdrop,
+        dim[3] + (lit[3] - dim[3]) * backdrop, 0.95)
+    for i = 1, blips.n, 2 do
+        g.rectangle("fill", view.cx + blips[i] - half, view.cy + blips[i + 1] - half, half * 2, half * 2)
+    end
+end
+
 -- The entities that can show on the radar, rebuilt when a stage load replaces the
 -- world's entity list: most of a stage is scenery that never shows.
 function Hud:_radar_entities()
@@ -746,40 +779,42 @@ function Hud:_draw_radar(g, item, x, y, s)
     -- Bucket blips by priority and draw low-to-high so the mission goal is never
     -- hidden under a building/enemy dot: buildings (brown) and the home base
     -- (black: its buildings, and the pad as a larger blip) first, enemies (red) next, objectives (white) last on top.
-    local buildings, enemies, objectives, air, pickups = {}, {}, {}, {}, {}
-    local base, base_buildings = {}, {}
-
-    local function plot(bucket, ex, ey)
-        local wdx, wdy = self.world:delta(ex, ey, p.x, p.y)
-        local dx = wdx * px_per_unit
-        local dy = wdy * px_per_unit
-        local rx = dx * cos_pa - dy * sin_pa
-        local ry = dx * sin_pa + dy * cos_pa
-        if rx * rx + ry * ry <= r * r then bucket[#bucket + 1] = { rx, ry } end
+    local view = self._radar_view
+    if not view then
+        view = { blips = {} }
+        for _, name in ipairs(RADAR_BLIP_LISTS) do view.blips[name] = { n = 0 } end
+        self._radar_view = view
     end
+    local blips = view.blips
+    for _, name in ipairs(RADAR_BLIP_LISTS) do blips[name].n = 0 end
+    view.x, view.y, view.scale = p.x, p.y, px_per_unit
+    view.cos, view.sin, view.r2 = cos_pa, sin_pa, r * r
+    view.cx, view.cy, view.dot_r = cx, cy, dot_r
+    view.backdrop = Config.radar_backdrop or 0
+
+    local world = self.world
     for _, e in ipairs(self:_radar_entities()) do
         if e:is_alive() and not e.dormant then
             local kind = classes[e.class_idx + 1].kind_name
             local bucket
-            if     e.objective          then bucket = objectives
-            elseif RADAR_ENEMY[kind]    then bucket = enemies
-            elseif e.base_building      then bucket = base_buildings
-            else                             bucket = buildings
+            if     e.objective          then bucket = blips.objectives
+            elseif RADAR_ENEMY[kind]    then bucket = blips.enemies
+            elseif e.base_building      then bucket = blips.base_buildings
+            else                             bucket = blips.buildings
             end
-            plot(bucket, e.x, e.y)
+            plot_blip(world, view, bucket, e.x, e.y)
         end
     end
 
-    local home = self.world.home_entity
-    if home then plot(base, home.x, home.y) end
+    local home = world.home_entity
+    if home then plot_blip(world, view, blips.base, home.x, home.y) end
 
     -- Places a mission points at (a map's objective to get somewhere).
-    local places = {}
-    for _, mark in ipairs(self.world.marks or {}) do plot(places, mark.x, mark.y) end
+    for _, mark in ipairs(world.marks or NONE) do plot_blip(world, view, blips.places, mark.x, mark.y) end
 
     -- Airborne enemy helicopters live outside world.entities (heli system).
-    for _, h in ipairs(self.world.air_units or {}) do
-        if h.state == "alive" then plot(air, h.x, h.y) end
+    for _, h in ipairs(world.air_units or NONE) do
+        if h.state == "alive" then plot_blip(world, view, blips.air, h.x, h.y) end
     end
 
     -- Power-ups, blinking fast once they are about to expire.
@@ -787,39 +822,28 @@ function Hud:_draw_radar(g, item, x, y, s)
     if powerups then
         for _, pu in ipairs(powerups.list) do
             if not powerups:expiring(pu) or math.floor(pu.age * RADAR_PICKUP_BLINK * 2) % 2 == 0 then
-                plot(pickups, pu.x, pu.y)
+                plot_blip(world, view, blips.pickups, pu.x, pu.y)
             end
         end
     end
 
     -- EXTRA (air_strike_fx): pending air strike targets, blinking.
-    local strikes    = {}
     local air_strike = Config.air_strike_fx and self.combat and self.combat.air_strike
-    if air_strike and math.floor(self.world.time * RADAR_STRIKE_BLINK * 2) % 2 == 0 then
+    if air_strike and math.floor(world.time * RADAR_STRIKE_BLINK * 2) % 2 == 0 then
         for _, strike in ipairs(air_strike.strikes) do
-            if air_strike:landing(strike) then plot(strikes, strike.x, strike.y) end
+            if air_strike:landing(strike) then plot_blip(world, view, blips.strikes, strike.x, strike.y) end
         end
     end
 
-    local backdrop = Config.radar_backdrop or 0
-    local function draw_blips(blips, colors, size)
-        local half     = dot_r * (size or 1)
-        local dim, lit = colors.classic, colors.bright
-        g.setColor(dim[1] + (lit[1] - dim[1]) * backdrop, dim[2] + (lit[2] - dim[2]) * backdrop,
-            dim[3] + (lit[3] - dim[3]) * backdrop, 0.95)
-        for _, b in ipairs(blips) do
-            g.rectangle("fill", cx + b[1] - half, cy + b[2] - half, half * 2, half * 2)
-        end
-    end
-    draw_blips(buildings,      RADAR_COLORS.building)
-    draw_blips(base_buildings, RADAR_COLORS.base)
-    draw_blips(base,           RADAR_COLORS.base, item.base_size or 1.6)
-    draw_blips(enemies,        RADAR_COLORS.enemy)
-    draw_blips(air,            RADAR_COLORS.air)
-    draw_blips(pickups,        RADAR_COLORS.pickup)
-    draw_blips(strikes,        RADAR_COLORS.strike, 1.6)
-    draw_blips(objectives,     RADAR_COLORS.objective)
-    draw_blips(places,         RADAR_COLORS.objective, item.place_size or 1.6)
+    draw_blips(g, view, blips.buildings,      RADAR_COLORS.building)
+    draw_blips(g, view, blips.base_buildings, RADAR_COLORS.base)
+    draw_blips(g, view, blips.base,           RADAR_COLORS.base, item.base_size or 1.6)
+    draw_blips(g, view, blips.enemies,        RADAR_COLORS.enemy)
+    draw_blips(g, view, blips.air,            RADAR_COLORS.air)
+    draw_blips(g, view, blips.pickups,        RADAR_COLORS.pickup)
+    draw_blips(g, view, blips.strikes,        RADAR_COLORS.strike, 1.6)
+    draw_blips(g, view, blips.objectives,     RADAR_COLORS.objective)
+    draw_blips(g, view, blips.places,         RADAR_COLORS.objective, item.place_size or 1.6)
 
     -- Co-op teammate (split screen): a larger dot in the teammate's color.
     local mate = self.coplayer

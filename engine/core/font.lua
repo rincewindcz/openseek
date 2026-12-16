@@ -22,6 +22,9 @@ local Font = Class()
 
 local cache = {}
 
+-- name -> mission -> the name of that mission's own cut, or false for none.
+local own_cut = {}
+
 -- Fonts shipped by the exporter, in a stable order for the gallery.
 Font.NAMES = {
     "phasenum", "gov", "gov2", "overkill0", "overkill1", "overkill2", "overkill3", "overkill4",
@@ -40,9 +43,19 @@ end
 -- The cut of a font a mission ships for its own HUD palette (the night
 -- mission's green CHARS is "chars3"), else the shared font.
 function Font.for_mission(name, mission)
-    local own = name .. tostring(mission)
-    if mission and Assets.exists("fonts/" .. own .. ".json") then return Font.get(own) end
-    return Font.get(name)
+    if not mission then return Font.get(name) end
+    local by_mission = own_cut[name]
+    if not by_mission then
+        by_mission = {}
+        own_cut[name] = by_mission
+    end
+    local own = by_mission[mission]
+    if own == nil then
+        own = name .. tostring(mission)
+        if not Assets.exists("fonts/" .. own .. ".json") then own = false end
+        by_mission[mission] = own
+    end
+    return Font.get(own or name)
 end
 
 function Font:init(name)

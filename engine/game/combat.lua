@@ -575,23 +575,6 @@ function CombatSystem:_nearest_player(x, y)
     return best
 end
 
--- Nearest live, damageable entity to a point within range (lock-on target for
--- the player's homing missiles).
-function CombatSystem:_nearest_enemy(x, y, range)
-    local best, best_d2
-    local r2 = range and range * range or nil
-    for _, e in ipairs(self.world.hittable) do
-        if e:is_alive() and not e.hide_shielded then
-            local dx, dy = self.world:delta(e.x, e.y, x, y)
-            local d2 = dx * dx + dy * dy
-            if (not r2 or d2 <= r2) and (not best_d2 or d2 < best_d2) then
-                best, best_d2 = e, d2
-            end
-        end
-    end
-    return best
-end
-
 -- Half-angle (deg) of the forward cone a player's locking weapon acquires
 -- within: the original only locks onto a target held in front of the vehicle.
 local LOCK_ARC_DEG = 45
@@ -639,7 +622,9 @@ function CombatSystem:player_lock_target(x, y, facing_deg, range, kind, arc_deg)
     if kind == "air" then return self:_lock_air(x, y, facing_deg, range, arc_deg) end
     local best, best_pri, best_d2
     local r2 = range and range * range or nil
-    for _, e in ipairs(self.world.hittable) do
+    local near, n = self.world:hittable_near(x, y, range)
+    for i = 1, n do
+        local e = near[i]
         if e:is_alive() and not e.hide_shielded then
             local dx, dy = self.world:delta(e.x, e.y, x, y)
             local d2 = dx * dx + dy * dy
@@ -655,6 +640,7 @@ function CombatSystem:player_lock_target(x, y, facing_deg, range, kind, arc_deg)
             end
         end
     end
+    self.world:release_hittable()
     return best
 end
 
@@ -842,7 +828,9 @@ function CombatSystem:_update_effects(dt)
                 effect.hit = true
                 local radius = effect.radius or 0
                 local r2     = radius * radius
-                for _, e in ipairs(self.world.hittable) do
+                local near, n = self.world:hittable_near(effect.x, effect.y, radius)
+                for i = 1, n do
+                    local e = near[i]
                     if e:is_alive() and not e.hide_shielded then
                         local dx, dy = self.world:delta(e.x, e.y, effect.x, effect.y)
                         if dx * dx + dy * dy < r2 then
@@ -851,6 +839,7 @@ function CombatSystem:_update_effects(dt)
                         end
                     end
                 end
+                self.world:release_hittable()
                 if effect.shooter then
                     self:_hurt_teammates(effect.shooter, effect.x, effect.y, effect.radius or 0, effect.damage)
                 end
@@ -898,7 +887,9 @@ local CRUSH_RADIUS = 12
 function CombatSystem:crush_units(p)
     if not (p and p.vehicle == "tank") then return end
     if math.abs(p.speed or 0) < 5 then return end
-    for _, e in ipairs(self.world.hittable) do
+    local near, n = self.world:hittable_near(p.x, p.y, CRUSH_RADIUS + self.world.max_hit_radius)
+    for i = 1, n do
+        local e = near[i]
         if e:is_alive() and e.type_data.sprite == "soldier" then
             local dx, dy = self.world:delta(e.x, e.y, p.x, p.y)
             local rr     = CRUSH_RADIUS + (e.type_data.hit_radius or 0)
@@ -910,6 +901,7 @@ function CombatSystem:crush_units(p)
             end
         end
     end
+    self.world:release_hittable()
 end
 
 -- The impact effect a weapon spawns on the entity it hits. A list picks at
@@ -928,37 +920,46 @@ function CombatSystem:_check_hit(projectile)
         -- helicopters. Unguided weapons (no target_kind) hit anything.
         local tk = projectile.weapon_def.target_kind
         if tk ~= "air" then
-        for _, e in ipairs(self.world.hittable) do
-            if e:is_alive() and not e.hide_shielded then
-                local hit_radius = e.type_data.hit_radius
-                local dx, dy = self.world:delta(e.x, e.y, projectile.x, projectile.y)
-                local reach  = projectile.radius + hit_radius
-                if dx * dx + dy * dy < reach * reach
-                    and not (projectile.pierced and projectile.pierced[e]) then
-                    e:on_hit(self:_hit_clip(projectile.weapon_def))
-                    local killed = e:take_damage(projectile.damage, projectile.vx, projectile.vy)
-                    -- A round that carries no burst of its own still cracks off
-                    -- the target it did not kill; a kill has its own explosion.
-                    if e:is_alive() and (projectile.weapon_def.explosion or "explosion_none") == "explosion_none"
-                        and projectile.weapon_def.ricochet ~= false then
-                        self.world:sound("impact.ricochet", projectile.x, projectile.y)
+            -- The first entity in list order the round touches.
+            local e
+            local near, n = self.world:hittable_near(projectile.x, projectile.y,
+                projectile.radius + self.world.max_hit_radius)
+            for i = 1, n do
+                local cand = near[i]
+                if cand:is_alive() and not cand.hide_shielded then
+                    local dx, dy = self.world:delta(cand.x, cand.y, projectile.x, projectile.y)
+                    local reach  = projectile.radius + cand.type_data.hit_radius
+                    if dx * dx + dy * dy < reach * reach
+                        and not (projectile.pierced and projectile.pierced[cand]) then
+                        e = cand
+                        break
                     end
-                    if projectile.aoe > 0 then self:_apply_aoe(projectile) end
-                    if killed then self:_credit_kill(projectile.shooter, e, killed) end
-                    self.world:projectile_impact(projectile.x, projectile.y, projectile.weapon)
-                    -- A piercing round (power shell) flies on through what it kills;
-                    -- a folded turret's hull is still ahead of it.
-                    if killed and projectile.weapon_def.pierce then
-                        if killed == "hull" then
-                            projectile.pierced = projectile.pierced or {}
-                            projectile.pierced[e] = true
-                        end
-                        return false
-                    end
-                    return true
                 end
             end
-        end
+            self.world:release_hittable()
+            if e then
+                e:on_hit(self:_hit_clip(projectile.weapon_def))
+                local killed = e:take_damage(projectile.damage, projectile.vx, projectile.vy)
+                -- A round that carries no burst of its own still cracks off
+                -- the target it did not kill; a kill has its own explosion.
+                if e:is_alive() and (projectile.weapon_def.explosion or "explosion_none") == "explosion_none"
+                    and projectile.weapon_def.ricochet ~= false then
+                    self.world:sound("impact.ricochet", projectile.x, projectile.y)
+                end
+                if projectile.aoe > 0 then self:_apply_aoe(projectile) end
+                if killed then self:_credit_kill(projectile.shooter, e, killed) end
+                self.world:projectile_impact(projectile.x, projectile.y, projectile.weapon)
+                -- A piercing round (power shell) flies on through what it kills;
+                -- a folded turret's hull is still ahead of it.
+                if killed and projectile.weapon_def.pierce then
+                    if killed == "hull" then
+                        projectile.pierced = projectile.pierced or {}
+                        projectile.pierced[e] = true
+                    end
+                    return false
+                end
+                return true
+            end
         end
         -- Airborne enemy helicopters (owned by the heli system, not world.entities).
         if tk ~= "ground" and self.heli_sys then
@@ -1092,7 +1093,9 @@ function CombatSystem:_detonate(projectile)
         { scale = 1.5, sound = "explosion.bomb" })
     self.world:spawn_debris(projectile.x, projectile.y, "blast")
     local r = projectile.aoe > 0 and projectile.aoe or 120
-    for _, e in ipairs(self.world.hittable) do
+    local near, n = self.world:hittable_near(projectile.x, projectile.y, r)
+    for i = 1, n do
+        local e = near[i]
         if e:is_alive() and not e.hide_shielded then
             local dx, dy = self.world:delta(e.x, e.y, projectile.x, projectile.y)
             if math.abs(dx) < r and math.abs(dy) < r then
@@ -1102,6 +1105,7 @@ function CombatSystem:_detonate(projectile)
             end
         end
     end
+    self.world:release_hittable()
     local self_damage = projectile.weapon_def.self_damage or projectile.damage
     if not projectile.remote then
         if projectile.owner == "player" then
@@ -1129,7 +1133,9 @@ end
 -- Under friendly fire the other players in it take it too.
 function CombatSystem:_apply_aoe(projectile)
     local r2 = projectile.aoe * projectile.aoe
-    for _, e in ipairs(self.world.hittable) do
+    local near, n = self.world:hittable_near(projectile.x, projectile.y, projectile.aoe)
+    for i = 1, n do
+        local e = near[i]
         if e:is_alive() and not e.hide_shielded then
             local dx, dy = self.world:delta(e.x, e.y, projectile.x, projectile.y)
             if dx * dx + dy * dy < r2 then
@@ -1138,6 +1144,7 @@ function CombatSystem:_apply_aoe(projectile)
             end
         end
     end
+    self.world:release_hittable()
     self:_hurt_teammates(projectile.shooter, projectile.x, projectile.y, projectile.aoe, projectile.damage * 0.5)
 end
 

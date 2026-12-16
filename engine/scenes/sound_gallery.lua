@@ -7,7 +7,7 @@ local Audio = require "engine.core.audio"
 
 -- Test scene of a developer run (F10 in the main menu): every imported sound in
 -- assets/sounds.json laid out by category as clickable rows. Click a row to play
--- it (a ▶ triangle) and select it; the sounding row shows a ■ stop square and a
+-- it (a play triangle) and select it; the sounding row shows a stop square and a
 -- click stops it. The categories are rough, so a selected sound can be re-filed:
 -- number keys 1-9 move it to that category, [ / ] to the previous/next one, and
 -- [S] saves the new layout back to assets/sounds.json. Categories pack left-to-

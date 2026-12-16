@@ -163,8 +163,9 @@ function Camera:project(wx, wy)
     return cx + rx * z, cy + ry * z
 end
 
--- Viewport in world coordinates (expanded for rotation so culling stays correct).
-function Camera:viewport(margin)
+-- Viewport bounds in world coordinates (expanded for rotation so culling stays
+-- correct): x0, x1, y0, y1.
+function Camera:bounds(margin)
     margin = margin or 64
     local w, h = self:dims()
     local z = self:zoom()
@@ -174,28 +175,33 @@ function Camera:viewport(margin)
         margin = math.max(margin, diag)
     end
     margin = margin + (self.cull_margin or 0)
-    return {
-        x0 = self.x - w / 2 / z - margin,
-        x1 = self.x + w / 2 / z + margin,
-        y0 = self.y - h / 2 / z - margin,
-        y1 = self.y + h / 2 / z + margin,
-    }
+    return self.x - w / 2 / z - margin, self.x + w / 2 / z + margin,
+           self.y - h / 2 / z - margin, self.y + h / 2 / z + margin
 end
 
 -- World-copy offsets {ox, oy} that overlap the current viewport, so the seamless
 -- (toroidal) map can be drawn by translating world-space passes once per copy.
 -- One tile inland, two across a seam, four at a corner; more only when zoomed far
--- enough out that several map copies fit on screen.
+-- enough out that several map copies fit on screen. The list is kept until the
+-- copies change; callers only read it.
 function Camera:tiles()
-    local s  = self.world_size
-    local vp = self:viewport()
-    local tiles = {}
-    for kx = math.floor(vp.x0 / s), math.floor(vp.x1 / s) do
-        for ky = math.floor(vp.y0 / s), math.floor(vp.y1 / s) do
-            tiles[#tiles + 1] = { ox = kx * s, oy = ky * s }
+    local s = self.world_size
+    local x0, x1, y0, y1 = self:bounds()
+    local kx0, kx1 = math.floor(x0 / s), math.floor(x1 / s)
+    local ky0, ky1 = math.floor(y0 / s), math.floor(y1 / s)
+    local cached = self._tiles
+    if not (cached and cached.s == s and cached.kx0 == kx0 and cached.kx1 == kx1
+            and cached.ky0 == ky0 and cached.ky1 == ky1) then
+        local tiles = {}
+        for kx = kx0, kx1 do
+            for ky = ky0, ky1 do
+                tiles[#tiles + 1] = { ox = kx * s, oy = ky * s }
+            end
         end
+        cached = { s = s, kx0 = kx0, kx1 = kx1, ky0 = ky0, ky1 = ky1, list = tiles }
+        self._tiles = cached
     end
-    return tiles
+    return cached.list
 end
 
 return Camera

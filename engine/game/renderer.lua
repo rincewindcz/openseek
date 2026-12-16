@@ -3,6 +3,7 @@
 
 local Class     = require "engine.core.class"
 local Animation = require "engine.core.animation"
+local Atlas     = require "engine.core.atlas"
 local World     = require "engine.game.world"
 local Terrain   = require "engine.game.terrain"
 
@@ -13,6 +14,30 @@ function Renderer:init(world, camera)
     self.camera        = camera
     self.highlight     = nil        -- Entity to tint (debug selection / hover)
     self.terrain       = Terrain:new()   -- the ground of a map mixing art sets
+    self._vp           = { x0 = 0, x1 = 0, y0 = 0, y1 = 0 }   -- see Renderer:_viewport
+    self._tile_vp      = { x0 = 0, x1 = 0, y0 = 0, y1 = 0 }   -- see Renderer:_tile_viewport
+    self._pieces       = {}         -- stage sprite Image -> { image, quad } in the atlas
+    self._pieces_of    = nil        -- the world.image_files the atlas was packed from
+end
+
+-- Draw a stage sprite through the atlas, where props of a stage share one
+-- texture and batch; a sprite the atlas left out is drawn on its own.
+function Renderer:_draw_sprite(img, x, y, rot, sx, sy, ox, oy)
+    local piece = self._pieces[img]
+    if piece then
+        love.graphics.draw(piece.image, piece.quad, x, y, rot, sx, sy, ox, oy)
+    else
+        love.graphics.draw(img, x, y, rot, sx, sy, ox, oy)
+    end
+end
+
+-- Pack the loaded stage's sprites into the atlas, once per stage load.
+function Renderer:_fit_atlas()
+    local files = self.world.image_files
+    if self._pieces_of ~= files then
+        self._pieces_of = files
+        self._pieces    = Atlas.pack(files)
+    end
 end
 
 -- Pulsing additive pass over a just-drawn sprite to mark the debug selection.
@@ -49,18 +74,31 @@ end
 -- Run a layer function once per overlapping map copy so the world reads as
 -- seamless across the wrapped (toroidal) edges; culling uses the copy-local
 -- viewport. Shared by the ground and object passes.
+-- The camera's viewport, in one table reused by every pass.
+function Renderer:_viewport()
+    local vp = self._vp
+    vp.x0, vp.x1, vp.y0, vp.y1 = self.camera:bounds()
+    return vp
+end
+
+-- The viewport vp in the coordinates of the world copy t. One table serves
+-- every copy: a pass reads it only while it draws that copy.
+function Renderer:_tile_viewport(vp, t)
+    local tile_vp = self._tile_vp
+    tile_vp.x0, tile_vp.x1 = vp.x0 - t.ox, vp.x1 - t.ox
+    tile_vp.y0, tile_vp.y1 = vp.y0 - t.oy, vp.y1 - t.oy
+    return tile_vp
+end
+
 function Renderer:_world_pass(fn)
     local g  = love.graphics
-    local vp = self.camera:viewport()
+    local vp = self:_viewport()
     g.push()
     self.camera:apply()
     for _, t in ipairs(self.camera:tiles()) do
         g.push()
         g.translate(t.ox, t.oy)
-        fn(self, {
-            x0 = vp.x0 - t.ox, x1 = vp.x1 - t.ox,
-            y0 = vp.y0 - t.oy, y1 = vp.y1 - t.oy,
-        })
+        fn(self, self:_tile_viewport(vp, t))
         g.pop()
     end
     g.pop()
@@ -133,8 +171,9 @@ end
 -- non-occluders, "over" only occluders, nil draws all. index is the list's
 -- World y lookup; only entries near the viewport band are visited.
 function Renderer:_draw_entities(list, index, vp, mode)
+    self:_fit_atlas()
     love.graphics.setColor(1, 1, 1)
-    World.each_in_y(list, index, vp.y0, vp.y1, self._draw_entity, self, vp, mode)
+    World.each_in_box(list, index, vp.x0, vp.x1, vp.y0, vp.y1, self._draw_entity, self, vp, mode)
 end
 
 function Renderer:_draw_entity(e, vp, mode)
@@ -169,7 +208,7 @@ function Renderer:_draw_entity(e, vp, mode)
             else
                 rot, sy = e:draw_angle_rad(cls.angle_steps), 1
             end
-            g.draw(r.img, e.x, e.y, rot, 1, sy, -r.ox, -r.oy)
+            self:_draw_sprite(r.img, e.x, e.y, rot, 1, sy, -r.ox, -r.oy)
             -- EXTRA (hit_flash)
             local impactfx = self.world.impactfx
             if impactfx then impactfx:draw_flash(e, r.img, e.x, e.y, rot, 1, sy, -r.ox, -r.oy) end
@@ -189,7 +228,7 @@ function Renderer:_draw_entity(e, vp, mode)
             if e.turret_alive then
                 local tr  = e.turret_render
                 local rot = e.aim_angle * math.pi / 180
-                g.draw(tr.img, e.x, e.y, rot, 1, 1, tr.ax, tr.ay)
+                self:_draw_sprite(tr.img, e.x, e.y, rot, 1, 1, tr.ax, tr.ay)
                 local impactfx = self.world.impactfx
                 if impactfx then impactfx:draw_flash(e, tr.img, e.x, e.y, rot, 1, 1, tr.ax, tr.ay) end
             end
@@ -240,7 +279,7 @@ function Renderer:draw_explosions()
     local w = self.world
     self:_world_pass(function(_, vp)
         love.graphics.setColor(1, 1, 1)
-        World.each_in_y(w.objects, w.object_index, vp.y0, vp.y1, self._draw_explosion, self, vp)
+        World.each_in_box(w.objects, w.object_index, vp.x0, vp.x1, vp.y0, vp.y1, self._draw_explosion, self, vp)
     end)
 end
 
@@ -260,7 +299,7 @@ end
 function Renderer:_draw_craters(vp)
     local w = self.world
     love.graphics.setColor(1, 1, 1)
-    World.each_in_y(w.objects, w.object_index, vp.y0, vp.y1, self._draw_crater, self, vp)
+    World.each_in_box(w.objects, w.object_index, vp.x0, vp.x1, vp.y0, vp.y1, self._draw_crater, self, vp)
 end
 
 function Renderer:_draw_crater(e, vp)
@@ -308,16 +347,13 @@ function Renderer:draw_debris()
     local w = self.world
     if #w.debris.pieces == 0 and #w.debris.puffs == 0 then return end
     local g  = love.graphics
-    local vp = self.camera:viewport()
+    local vp = self:_viewport()
     g.push()
     self.camera:apply()
     for _, t in ipairs(self.camera:tiles()) do
         g.push()
         g.translate(t.ox, t.oy)
-        self:_draw_debris({
-            x0 = vp.x0 - t.ox, x1 = vp.x1 - t.ox,
-            y0 = vp.y0 - t.oy, y1 = vp.y1 - t.oy,
-        })
+        self:_draw_debris(self:_tile_viewport(vp, t))
         g.pop()
     end
     g.pop()
@@ -387,7 +423,7 @@ function Renderer:_draw_unit(e)
     if img then
         local iw, ih = img:getDimensions()
         g.setColor(1, 1, 1)
-        g.draw(img, x, y, rot, 1, 1, iw / 2, ih / 2)
+        self:_draw_sprite(img, x, y, rot, 1, 1, iw / 2, ih / 2)
         if e.objective and e:is_alive() then self:_glint(img, x, y, rot, iw / 2, ih / 2) end
         if e == self.highlight then
             self:_glow(img, x, y, rot, 1, 1, iw / 2, ih / 2)

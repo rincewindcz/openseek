@@ -148,13 +148,87 @@ end
 
 -- checksum
 
+local HASH_MOD = 2147483647
+
 -- Fold a string into a running hash. Kept inside double precision (the largest
 -- intermediate is 31 * 2^31, well under 2^53) so it is exact everywhere Lua runs.
 local function fold(hash, s)
     for i = 1, #s do
-        hash = (hash * 31 + s:byte(i)) % 2147483647
+        hash = (hash * 31 + s:byte(i)) % HASH_MOD
     end
     return hash
+end
+
+-- (a * b) % HASH_MOD, exact in doubles: b is split into 16-bit halves so no
+-- product reaches 2^53.
+local function mul_mod(a, b)
+    local high = math.floor(b / 65536)
+    local low  = b - high * 65536
+    return ((a * high) % HASH_MOD * 65536 + a * low) % HASH_MOD
+end
+
+-- Folding a string s is affine: fold(h, s) = (h * 31^#s + fold(0, s)) % HASH_MOD,
+-- and so is a run of folds. Each entity's "hp;state|" is kept as such a map
+-- (scale, add) in a leaf of a segment tree whose nodes compose their two
+-- children, so a checksum compares every entity with its leaf and recomposes
+-- only the paths above the few that changed: the thousands of props whose hp
+-- and state never change cost one comparison each. Trees are keyed weakly by
+-- the entity list; nothing here is simulation state.
+local entity_trees = setmetatable({}, { __mode = "k" })
+
+-- Node k becomes its left child's map followed by its right child's.
+local function compose(tree, k)
+    local scale, add = tree.scale, tree.add
+    local left, right = 2 * k, 2 * k + 1
+    scale[k] = mul_mod(scale[left], scale[right])
+    add[k]   = (mul_mod(add[left], scale[right]) + add[right]) % HASH_MOD
+end
+
+local function set_leaf(tree, i, hp, state)
+    local s     = string.format("%.17g;%s|", hp, state)
+    local scale = 1
+    for _ = 1, #s do scale = scale * 31 % HASH_MOD end
+    local k = tree.size + i - 1
+    tree.scale[k], tree.add[k] = scale, fold(0, s)
+    tree.hp[i], tree.state[i] = hp, state
+end
+
+local function entity_tree(list)
+    local n    = #list
+    local tree = entity_trees[list]
+    if tree and tree.n == n then return tree end
+    local size = 1
+    while size < n do size = size * 2 end
+    tree = { n = n, size = size, scale = {}, add = {}, hp = {}, state = {} }
+    for k = size, 2 * size - 1 do tree.scale[k], tree.add[k] = 1, 0 end
+    for i = 1, n do
+        local e = list[i]
+        set_leaf(tree, i, e.hp or 0, e.state or "")
+    end
+    for k = size - 1, 1, -1 do compose(tree, k) end
+    entity_trees[list] = tree
+    return tree
+end
+
+-- The fold of every entity's "hp;state|" onto 5381, in list order.
+local function entity_hash(list)
+    local tree = entity_tree(list)
+    local hps, states, size = tree.hp, tree.state, tree.size
+    for i = 1, tree.n do
+        local e = list[i]
+        local hp, state = e.hp or 0, e.state or ""
+        local was = hps[i]
+        -- 0 and -0 compare equal but format differently.
+        if hp ~= was or state ~= states[i] or (hp == 0 and 1 / hp ~= 1 / was) then
+            set_leaf(tree, i, hp, state)
+            local k = math.floor((size + i - 1) / 2)
+            while k >= 1 do
+                compose(tree, k)
+                k = math.floor(k / 2)
+            end
+        end
+    end
+    return (mul_mod(5381, tree.scale[1]) + tree.add[1]) % HASH_MOD
 end
 
 -- The simulation state as three hashes plus their combination: player kinematics
@@ -168,10 +242,7 @@ function Replay.checksum_parts(world, players, combat)
         ph = fold(ph, string.format("%.17g;%.17g;%.17g;%.17g;%.17g;%d;%d|",
             p.x, p.y, p.angle, p.armor or 0, p.fuel or 0, p.lives or 0, p.pows or 0))
     end
-    local eh = 5381
-    for _, e in ipairs(world.entities) do
-        eh = fold(eh, string.format("%.17g;%s|", e.hp or 0, e.state or ""))
-    end
+    local eh = entity_hash(world.entities)
     local mh = fold(5381, string.format("%d;%d;%.17g",
         #((combat and combat.projectiles) or {}), world.rng.draws, world.time))
     local all = fold(fold(fold(5381, tostring(ph)), tostring(eh)), tostring(mh))

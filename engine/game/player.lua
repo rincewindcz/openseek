@@ -485,7 +485,9 @@ local BLAST_DAMAGE = 20    -- toughness damage to nearby entities, the bomb's bl
 function Player:_death_blast()
     if not self.world then return end
     local r2 = BLAST_RADIUS * BLAST_RADIUS
-    for _, e in ipairs(self.world.hittable) do
+    local near, n = self.world:hittable_near(self.x, self.y, BLAST_RADIUS)
+    for i = 1, n do
+        local e = near[i]
         if e:is_alive() then
             local dx, dy = self.world:delta(e.x, e.y, self.x, self.y)
             if dx * dx + dy * dy < r2 then
@@ -493,6 +495,7 @@ function Player:_death_blast()
             end
         end
     end
+    self.world:release_hittable()
 end
 
 -- Begin the death sequence: a chopper falls and explodes on the ground; a tank

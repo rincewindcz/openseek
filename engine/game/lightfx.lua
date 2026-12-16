@@ -64,6 +64,11 @@ local BEAM_SIZE = 256   -- headlight beam sprite resolution
 -- times the art's own brightness in a normalized target.
 local LIGHT_RANGE = 4
 
+-- Share of the screen's resolution the light map is built at (data/lightfx.json
+-- "map_scale"). Light is smooth, so a smaller map filtered up looks the same
+-- and, at one half, fills a quarter of the pixels.
+local MAP_SCALE = 0.5
+
 -- How long a burning effect takes to reach and to leave its full light, as
 -- shares of its life.
 local EFFECT_FADE_IN  = 0.1
@@ -112,9 +117,10 @@ local function load_data()
     local ok, decoded = pcall(json.decode, raw or "")
     decoded = (ok and type(decoded) == "table") and decoded or {}
     data = {
-        night   = decoded.night   or {},
-        weapons = decoded.weapons or {},
-        effects = decoded.effects or {},
+        night     = decoded.night   or {},
+        weapons   = decoded.weapons or {},
+        effects   = decoded.effects or {},
+        map_scale = math.max(0.125, math.min(1, tonumber(decoded.map_scale) or MAP_SCALE)),
     }
     return data
 end
@@ -180,7 +186,9 @@ function LightFX:init()
     self.source_count = 0
     self.sky          = nil     -- lightning this frame: {r, g, b, wash, light}
     self.scene        = nil     -- the world view of a night stage, before lighting
-    self.map          = nil
+    self.map          = nil     -- the light map, at map_scale of the scene
+    self.mask         = nil     -- the night spot mask (NIGHT LIGHT off), at the scene's size
+    self.transform    = nil     -- the caller's transform, laid onto the light map
     self.cw           = 0
     self.ch           = 0
     self.scene_on     = false
@@ -404,9 +412,35 @@ function LightFX:_ensure(w, h)
     local query   = rawget(g, "getTextureFormats")
     local formats = query and query({ canvas = true }) or g.getCanvasFormats()
     local format  = formats.rgba16f and "rgba16f" or "normal"
+    -- WebGL 1 may not filter a float target: on the web the map keeps the
+    -- screen's resolution and is read texel for texel.
+    local scale = love.system.getOS() == "Web" and 1 or load_data().map_scale
     self.scene = g.newCanvas(w, h)
-    self.map   = g.newCanvas(w, h, { format = format })
+    self.map   = g.newCanvas(math.max(1, math.ceil(w * scale)), math.max(1, math.ceil(h * scale)),
+        { format = format })
+    if scale < 1 then self.map:setFilter("linear", "linear") end
+    self.mask  = nil
     self.cw, self.ch = w, h
+end
+
+-- Lay the caller's transform onto the light map, which may be smaller than the
+-- target it lights: the transform is rebuilt from where it puts three points
+-- and scaled down to the map.
+function LightFX:_fit_map()
+    local g      = love.graphics
+    local mw, mh = self.map:getDimensions()
+    if mw == self.cw and mh == self.ch then return end
+    local ox, oy = g.transformPoint(0, 0)
+    local ax, ay = g.transformPoint(1, 0)
+    local bx, by = g.transformPoint(0, 1)
+    self.transform = self.transform or love.math.newTransform()
+    self.transform:setMatrix(ax - ox, bx - ox, 0, ox,
+                             ay - oy, by - oy, 0, oy,
+                             0,       0,       1, 0,
+                             0,       0,       0, 1)
+    g.origin()
+    g.scale(mw / self.cw, mh / self.ch)
+    g.applyTransform(self.transform)
 end
 
 -- Start of a world pass. A night stage draws into a target of its own until
@@ -492,8 +526,15 @@ function LightFX:draw_night(camera)
     g.setCanvas(self.scene_prev)
     g.push("all")
     g.setScissor()
-    g.setCanvas(self.map)
-    if lit then self:_draw_light_map(camera) else self:_draw_spot_mask(camera) end
+    if lit then
+        g.setCanvas(self.map)
+        self:_fit_map()
+        self:_draw_light_map(camera)
+    else
+        self.mask = self.mask or g.newCanvas(self.cw, self.ch)
+        g.setCanvas(self.mask)
+        self:_draw_spot_mask(camera)
+    end
 
     g.origin()
     g.setCanvas(self.scene_prev)
@@ -506,7 +547,7 @@ function LightFX:draw_night(camera)
         self.shader:send("max_light", self.night.max_light or DEFAULT_NIGHT.max_light)
         g.setShader(self.shader)
     else
-        self.spot_shader:send("mask", self.map)
+        self.spot_shader:send("mask", self.mask)
         self.spot_shader:send("gain", NIGHT_SPOT_GAIN)
         self.spot_shader:send("lift", NIGHT_SPOT_LIFT)
         g.setShader(self.spot_shader)

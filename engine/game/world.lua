@@ -50,6 +50,13 @@ local MAP_PREFIX = "map_"
 
 local World = Class()
 
+-- Width of a column of the draw lookup (World.each_in_box), world px.
+local DRAW_COLUMN = 256
+
+-- Boxes whose candidates a draw lookup keeps (World.each_in_box): the copies of
+-- the world a frame draws, each walked by several passes.
+local DRAW_RECENT = 4
+
 -- A stage holds thousands of static props, so per-tick scans go through these
 -- load-time lookups instead of the full entity lists.
 --
@@ -57,15 +64,26 @@ local World = Class()
 -- units, hangar tanks and wandering soldiers move afterwards. A y-range query therefore
 -- binary-searches the load-time y of the static entries and checks the few
 -- mobile ones separately. ys[i] is list[i]'s load-time y; movers holds the
--- ascending list indices of the mobile entries.
-local function build_y_index(list)
-    local ys, movers = {}, {}
+-- ascending list indices of the mobile entries. columns splits the static
+-- entries by load-time x: each holds their ascending list indices (at) and
+-- load-time y (ys).
+local function build_y_index(list, size)
+    local ys, movers, columns = {}, {}, {}
+    local count = math.max(1, math.ceil(size / DRAW_COLUMN))
+    for c = 1, count do columns[c] = { at = {}, ys = {} } end
     for i, e in ipairs(list) do
         ys[i] = e.y
         e.mobile = (e.route_points or e.hideable or e.wanders) and true or false
-        if e.mobile then movers[#movers + 1] = i end
+        if e.mobile then
+            movers[#movers + 1] = i
+        else
+            local column = columns[math.max(0, math.min(count - 1, math.floor(e.x / DRAW_COLUMN))) + 1]
+            column.at[#column.at + 1] = i
+            column.ys[#column.ys + 1] = e.y
+        end
     end
-    return { ys = ys, movers = movers }
+    return { ys = ys, movers = movers, columns = columns, recent = {}, next_recent = 1,
+             heads = {}, ends = {}, runs = {} }
 end
 
 -- First and last list index whose load-time y lies in [y0, y1] (i0 > i1 if none).
@@ -82,6 +100,41 @@ local function y_span(ys, y0, y1)
         if ys[mid] <= y1 then lo = mid + 1 else hi = mid end
     end
     return i0, lo - 1
+end
+
+-- Side of a cell of the hittable grid (World:hittable_near), world px.
+local HIT_CELL = 128
+
+-- The hittable entities by the cell of their load-time place; mobile ones are
+-- kept apart and offered by every query. Cells and movers hold indices into
+-- the hittable list. buffers holds one result list per query in progress.
+local function build_hit_grid(hittable, size)
+    local cells = math.ceil(size / HIT_CELL)
+    local grid  = { size = size, cells = cells, by_cell = {}, movers = {}, buffers = {}, depth = 0 }
+    for i, e in ipairs(hittable) do
+        if e.mobile then
+            grid.movers[#grid.movers + 1] = i
+        else
+            local key  = math.floor((e.y % size) / HIT_CELL) * cells + math.floor((e.x % size) / HIT_CELL)
+            local cell = grid.by_cell[key]
+            if not cell then
+                cell = {}
+                grid.by_cell[key] = cell
+            end
+            cell[#cell + 1] = i
+        end
+    end
+    return grid
+end
+
+-- The cells of one axis holding [c - reach, c + reach] on the wrapped map: the
+-- first and how many, counted on past the last cell back to the first. nil when
+-- the span may reach every cell.
+local function cell_span(grid, c, reach)
+    if 2 * reach >= grid.size - HIT_CELL then return nil end
+    local first = math.floor(((c - reach) % grid.size) / HIT_CELL)
+    local last  = math.floor(((c + reach) % grid.size) / HIT_CELL)
+    return first, (last - first) % grid.cells + 1
 end
 
 -- Two-part objects folded at load: a co-located top sprite riding a hull. top is
@@ -128,6 +181,7 @@ function World:init()
     self.stages      = {}    -- sorted list of available stage names
     self.stage_index = 1
     self.images      = {}    -- class index+1 -> {img, ox, oy} or nil
+    self.image_files = {}    -- each stage sprite Image -> its path (the renderer's atlas)
     self.entities    = {}    -- all Entity instances
     self.decals      = {}    -- Entity instances with kind == 15, y-sorted
     self.objects     = {}    -- all other Entity instances, y-sorted
@@ -139,6 +193,8 @@ function World:init()
     self.awake       = {}    -- other entities while an effect plays on them (World:wake)
     self.droppers    = {}    -- entities that may drop a power-up on death, in entity order
     self.max_collision_radius = 0   -- largest solid collision radius, bounds World:blocked
+    self.max_hit_radius = 0  -- largest hit radius of a hittable entity
+    self.hit_grid    = nil   -- area lookup over hittable (see build_hit_grid)
     Entity.load_types("data/entity_types.json")
     -- Hand fixes over the original stage data (see World:_override).
     local raw = love.filesystem.read("data/overrides.json")
@@ -279,7 +335,8 @@ function World:load(name)
         if s == name then self.stage_index = i end
     end
 
-    self.images = {}
+    self.images      = {}
+    self.image_files = {}
     local cache = {}
     -- A map's classes name the pack stage each sprite comes from (render.dir).
     local function load_img(dir, file)
@@ -287,6 +344,7 @@ function World:load(name)
         if not cache[path] and love.filesystem.getInfo(path) then
             cache[path] = love.graphics.newImage(path)
             cache[path]:setFilter("nearest", "nearest")
+            self.image_files[cache[path]] = path
         end
         return cache[path]
     end
@@ -539,16 +597,19 @@ function World:load(name)
     end
     table.sort(self.decals,  by_y)
     table.sort(self.objects, by_y)
-    self.decal_index  = build_y_index(self.decals)
-    self.object_index = build_y_index(self.objects)
+    self.decal_index  = build_y_index(self.decals, self.stage.world_size)
+    self.object_index = build_y_index(self.objects, self.stage.world_size)
 
     -- Subsets for the per-tick scans. Entity:_start_death drops a power-up only
     -- from drop_kind, drop_random or crater_eligible entities, all fixed at load.
     self.hittable, self.droppers, self.updaters, self.awake = {}, {}, {}, {}
-    self.max_collision_radius = 0
+    self.max_collision_radius, self.max_hit_radius = 0, 0
     for _, e in ipairs(self.entities) do
         local td = e.type_data
-        if td and (td.hit_radius or 0) > 0 then self.hittable[#self.hittable + 1] = e end
+        if td and (td.hit_radius or 0) > 0 then
+            self.hittable[#self.hittable + 1] = e
+            self.max_hit_radius = math.max(self.max_hit_radius, td.hit_radius)
+        end
         if e.drop_kind or e.drop_random or e.crater_eligible then self.droppers[#self.droppers + 1] = e end
         e.prop = not (e.max_hp > 0 or e.route_points or e.has_turret)
         if not e.prop then self.updaters[#self.updaters + 1] = e end
@@ -561,6 +622,7 @@ function World:load(name)
     end
 
     self:_fit_wrap_period()
+    self.hit_grid = build_hit_grid(self.hittable, self.stage.world_size)
     Log.info("world", "loaded %s: %d entities", name, #self.entities)
 end
 
@@ -791,6 +853,67 @@ function World:blocked(x, y, radius, ignore)
     return false
 end
 
+-- The hittable entities that may lie within reach of (x, y) on both axes of
+-- the wrapped map, in hittable order: what a scan of the whole list would
+-- visit there, for the caller to narrow with its own exact test. reach nil
+-- offers every one. The list and its count n stay valid until the matching
+-- World:release_hittable; queries may nest.
+function World:hittable_near(x, y, reach)
+    local grid     = self.hit_grid
+    local hittable = self.hittable
+    grid.depth = grid.depth + 1
+    local out = grid.buffers[grid.depth]
+    if not out then
+        out = {}
+        grid.buffers[grid.depth] = out
+    end
+    local n = 0
+    local col, cols, row, rows
+    if reach then
+        col, cols = cell_span(grid, x, reach + 1)
+        row, rows = cell_span(grid, y, reach + 1)
+    end
+    if not (col and row) then
+        n = #hittable
+        for i = 1, n do out[i] = i end
+    else
+        local cells, by_cell = grid.cells, grid.by_cell
+        local sources = 0
+        for r = 0, rows - 1 do
+            local base = ((row + r) % cells) * cells
+            for c = 0, cols - 1 do
+                local cell = by_cell[base + (col + c) % cells]
+                if cell then
+                    sources = sources + 1
+                    for k = 1, #cell do
+                        n = n + 1
+                        out[n] = cell[k]
+                    end
+                end
+            end
+        end
+        local movers = grid.movers
+        if movers[1] then sources = sources + 1 end
+        for k = 1, #movers do
+            n = n + 1
+            out[n] = movers[k]
+        end
+        local tail = n + 1
+        while out[tail] do
+            out[tail] = nil
+            tail = tail + 1
+        end
+        if sources > 1 then table.sort(out) end
+    end
+    for i = 1, n do out[i] = hittable[out[i]] end
+    return out, n
+end
+
+-- End of the innermost World:hittable_near query.
+function World:release_hittable()
+    self.hit_grid.depth = self.hit_grid.depth - 1
+end
+
 -- The free spot for a circle of the given radius at or near (x, y): the place
 -- itself, else the nearest free one on the squares of FREE_STEP around it, ring
 -- by ring. (x, y) again when FREE_RINGS of them hold none.
@@ -813,22 +936,78 @@ function World:free_spot(x, y, radius)
     return x, y
 end
 
--- Call fn(ctx, e, a, b) in list order for every entry of list (decals or
--- objects, with their index) that may lie within y [y0, y1]: the static entries
--- whose load-time y does, plus every mobile entry. fn does its own exact test.
-function World.each_in_y(list, index, y0, y1, fn, ctx, a, b)
+-- Into out (out.n of them): the list indices of the static entries whose
+-- load-time place lies in the columns over [x0, x1] and within y [y0, y1], and
+-- of every mobile entry, ascending. Columns are clamped to the map, so an entry
+-- placed past its edge is found from the column at that edge.
+local function gather_box(index, x0, x1, y0, y1, out)
+    local columns = index.columns
+    local last    = #columns - 1
+    local first_c = math.max(0, math.min(last, math.floor(x0 / DRAW_COLUMN))) + 1
+    local last_c  = math.max(0, math.min(last, math.floor(x1 / DRAW_COLUMN))) + 1
+    local heads, ends, runs = index.heads, index.ends, index.runs
+    local k = 0
+    if x0 <= x1 then
+        for c = first_c, last_c do
+            local column = columns[c]
+            local i0, i1 = y_span(column.ys, y0, y1)
+            if i0 <= i1 then
+                k = k + 1
+                heads[k], ends[k], runs[k] = i0, i1, column.at
+            end
+        end
+    end
+    -- Merge the ascending runs of the columns and the movers.
     local movers = index.movers
     local m, nm  = 1, #movers
-    local i0, i1 = y_span(index.ys, y0, y1)
-    for i = i0, i1 do
-        while m <= nm and movers[m] < i do
-            fn(ctx, list[movers[m]], a, b)
-            m = m + 1
+    local n      = 0
+    while true do
+        local best, best_run
+        for j = 1, k do
+            local h = heads[j]
+            if h <= ends[j] then
+                local v = runs[j][h]
+                if not best or v < best then best, best_run = v, j end
+            end
         end
-        local e = list[i]
-        if not e.mobile then fn(ctx, e, a, b) end
+        if m <= nm and (not best or movers[m] < best) then
+            best = movers[m]
+            m    = m + 1
+        elseif best then
+            heads[best_run] = heads[best_run] + 1
+        else
+            break
+        end
+        n = n + 1
+        out[n] = best
     end
-    for k = m, nm do fn(ctx, list[movers[k]], a, b) end
+    out.n = n
+end
+
+-- Call fn(ctx, e, a, b) in list order for every entry of list (decals or
+-- objects, with their index) that may lie inside [x0, x1] x [y0, y1]: the
+-- static entries whose load-time place does, plus every mobile entry. fn does
+-- its own exact test. The static candidates depend on the box alone, so the
+-- last DRAW_RECENT boxes keep theirs for the other passes of a frame.
+function World.each_in_box(list, index, x0, x1, y0, y1, fn, ctx, a, b)
+    local recent = index.recent
+    local found
+    for i = 1, #recent do
+        local r = recent[i]
+        if r.x0 == x0 and r.x1 == x1 and r.y0 == y0 and r.y1 == y1 then
+            found = r
+            break
+        end
+    end
+    if not found then
+        local slot = index.next_recent
+        index.next_recent = slot % DRAW_RECENT + 1
+        found = recent[slot] or {}
+        recent[slot] = found
+        found.x0, found.x1, found.y0, found.y1 = x0, x1, y0, y1
+        gather_box(index, x0, x1, y0, y1, found)
+    end
+    for i = 1, found.n do fn(ctx, list[found[i]], a, b) end
 end
 
 -- EXTRA (explosive_trees): a tank driving into a tree pops it in a small blast
